@@ -11048,6 +11048,7 @@ class AIAgent:
                             base_url=self.base_url,
                             api_mode=self.api_mode,
                             api_call_count=api_call_count,
+                            messages=api_messages,
                             message_count=len(api_messages),
                             tool_count=len(self.tools or []),
                             approx_input_tokens=approx_tokens,
@@ -12811,6 +12812,7 @@ class AIAgent:
                         message_count=len(api_messages),
                         response_model=getattr(response, "model", None),
                         usage=self._usage_summary_for_api_request_hook(response),
+                        assistant_content=_assistant_text,
                         assistant_content_chars=len(_assistant_text),
                         assistant_tool_call_count=len(_assistant_tool_calls),
                     )

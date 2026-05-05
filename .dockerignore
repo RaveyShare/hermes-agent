@@ -2,20 +2,45 @@
 .git
 .gitignore
 .gitmodules
+.gitattributes
+.mailmap
 
-# Dependencies
+# Dependencies (host-side, will be reinstalled in image)
 node_modules
-**/node_modules
 .venv
 **/.venv
+venv
+**/__pycache__
+*.pyc
+*.pyo
+*.egg-info
+**/*.egg-info
 
 # CI/CD
 .github
 
-# Environment files
+# Environment files (secrets)
 .env
+.env.*
+!.env.example
+.envrc
 
+# Docs / release notes (large markdown not needed at runtime)
 *.md
+!README.md
+RELEASE_v*.md
 
-# Runtime data (bind-mounted at /opt/data; must not leak into build context)
+# Build / IDE
+.vscode
+.idea
+.DS_Store
+*.log
+dist
+build
+
+# Runtime data
 data/
+
+# Plans / scratch
+.plans/
+plans/

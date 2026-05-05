@@ -39,12 +39,20 @@ except Exception:  # pragma: no cover - fail-open when optional dep is missing
     Langfuse = None
     propagate_attributes = None
 
+try:
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+except Exception:  # pragma: no cover - fail-open when optional dep is missing
+    Resource = None
+    TracerProvider = None
+
 
 @dataclass
 class TraceState:
     trace_id: str
     root_ctx: Any
     root_span: Any
+    attrs_ctx: Any = None
     generations: Dict[str, Any] = field(default_factory=dict)
     tools: Dict[str, Any] = field(default_factory=dict)
     turn_tool_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -78,6 +86,20 @@ def _debug_enabled() -> bool:
 def _debug(message: str) -> None:
     if _debug_enabled():
         logger.info("Langfuse tracing: %s", message)
+
+
+def _build_tracer_provider() -> Any:
+    """Set a stable OTEL service name so Langfuse doesn't show unknown_service."""
+    if Resource is None or TracerProvider is None:
+        return None
+
+    service_name = _env("OTEL_SERVICE_NAME") or "hermes"
+    try:
+        resource = Resource.create({"service.name": service_name})
+        return TracerProvider(resource=resource)
+    except Exception as exc:  # pragma: no cover - fail-open
+        _debug(f"tracer provider init failed: {exc}")
+        return None
 
 
 # Sentinel: "_get_langfuse() has tried and failed". Lets us short-circuit
@@ -121,6 +143,9 @@ def _get_langfuse() -> Optional[Langfuse]:
         "secret_key": secret_key,
         "base_url": base_url,
     }
+    tracer_provider = _build_tracer_provider()
+    if tracer_provider is not None:
+        kwargs["tracer_provider"] = tracer_provider
     if environment:
         kwargs["environment"] = environment
     if release:
@@ -444,7 +469,10 @@ def _usage_and_cost(response: Any, *, provider: str, api_mode: str, model: str, 
 
 def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,
                       api_mode: str, messages: Any, client: Langfuse) -> TraceState:
-    trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{task_id or task_key}")
+    # Each turn must get its own trace id. Gateway conversations often reuse a
+    # stable task/session key across many messages, so a deterministic seed here
+    # would collapse multiple turns into one trace in Langfuse.
+    trace_id = client.create_trace_id()
     trace_input = _extract_last_user_message(messages)
     metadata = {
         "source": "hermes",
@@ -455,47 +483,32 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         "api_mode": api_mode,
     }
 
-    # session_id must be passed in trace_context for Langfuse session grouping.
     trace_ctx: Dict[str, Any] = {"trace_id": trace_id}
-    if session_id:
-        trace_ctx["session_id"] = session_id
+    root_ctx = client.start_as_current_observation(
+        trace_context=trace_ctx,
+        name="Hermes turn",
+        as_type="chain",
+        input=trace_input,
+        metadata=metadata,
+        end_on_exit=False,
+    )
+    root_span = root_ctx.__enter__()
+    attrs_ctx = None
 
+    # Langfuse sessions are trace attributes in SDK v4. They must be
+    # propagated after the root observation is active so they attach to the
+    # current trace and all child observations in this turn.
     if propagate_attributes is not None:
         try:
-            with propagate_attributes(
+            attrs_ctx = propagate_attributes(
                 session_id=session_id or task_key,
                 trace_name="Hermes turn",
                 tags=["hermes", "langfuse"],
-            ):
-                root_ctx = client.start_as_current_observation(
-                    trace_context=trace_ctx,
-                    name="Hermes turn",
-                    as_type="chain",
-                    input=trace_input,
-                    metadata=metadata,
-                    end_on_exit=False,
-                )
-                root_span = root_ctx.__enter__()
-        except Exception:
-            root_ctx = client.start_as_current_observation(
-                trace_context=trace_ctx,
-                name="Hermes turn",
-                as_type="chain",
-                input=trace_input,
-                metadata=metadata,
-                end_on_exit=False,
             )
-            root_span = root_ctx.__enter__()
-    else:
-        root_ctx = client.start_as_current_observation(
-            trace_context=trace_ctx,
-            name="Hermes turn",
-            as_type="chain",
-            input=trace_input,
-            metadata=metadata,
-            end_on_exit=False,
-        )
-        root_span = root_ctx.__enter__()
+            attrs_ctx.__enter__()
+        except Exception as exc:
+            _debug(f"propagate attributes failed: {exc}")
+            attrs_ctx = None
 
     try:
         root_span.set_trace_io(input=trace_input)
@@ -503,7 +516,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         pass
 
     _debug(f"started trace {trace_id} for {task_key}")
-    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span)
+    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span, attrs_ctx=attrs_ctx)
 
 
 def _start_child_observation(state: TraceState, *, client: Langfuse, name: str, as_type: str,
@@ -572,6 +585,15 @@ def _finish_trace(task_key: str, *, output: Any = None) -> None:
     except Exception as exc:  # pragma: no cover - fail-open
         _debug(f"finish trace failed: {exc}")
     finally:
+        try:
+            if state.attrs_ctx is not None:
+                state.attrs_ctx.__exit__(None, None, None)
+        except Exception:
+            pass
+        try:
+            state.root_ctx.__exit__(None, None, None)
+        except Exception:
+            pass
         try:
             client.flush()
         except Exception:
@@ -692,7 +714,7 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
                      api_mode: str = "", model: str = "", api_call_count: int = 0,
                      assistant_message: Any = None, response: Any = None,
                      api_duration: float = 0.0, finish_reason: str = "",
-                     usage: Any = None, assistant_content_chars: int = 0,
+                     usage: Any = None, assistant_content: Any = None, assistant_content_chars: int = 0,
                      assistant_tool_call_count: int = 0, assistant_response: Any = None,
                      **_: Any) -> None:
     client = _get_langfuse()
@@ -719,7 +741,9 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     else:
         # post_api_request path — reconstruct from summary kwargs
         output = {
-            "content": f"[{assistant_content_chars} chars]" if assistant_content_chars else None,
+            "content": _safe_value(assistant_content) if assistant_content is not None else (
+                f"[{assistant_content_chars} chars]" if assistant_content_chars else None
+            ),
             "reasoning": None,
             "tool_calls": [{"id": f"tc_{i}"} for i in range(assistant_tool_call_count)] if assistant_tool_call_count else [],
         }

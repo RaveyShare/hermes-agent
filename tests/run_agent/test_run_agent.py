@@ -2325,8 +2325,12 @@ class TestRunConversation:
         assert [call["api_call_count"] for call in pre_request_calls] == [1, 2]
         assert [call["api_call_count"] for call in post_request_calls] == [1, 2]
         assert all(call["session_id"] == agent.session_id for call in pre_request_calls)
-        assert all("message_count" in c and "messages" not in c for c in pre_request_calls)
+        assert all("message_count" in c and "messages" in c for c in pre_request_calls)
+        assert all(isinstance(c["messages"], list) for c in pre_request_calls)
         assert all("usage" in c and "response" not in c for c in post_request_calls)
+        assert all("assistant_content" in c for c in post_request_calls)
+        assert post_request_calls[0]["assistant_content"] == ""
+        assert post_request_calls[1]["assistant_content"] == "Done searching"
 
     def test_content_with_tool_calls_stays_silent_for_non_cli_quiet_mode(self, agent):
         self._setup_agent(agent)
